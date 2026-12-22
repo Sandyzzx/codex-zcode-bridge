@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { ZCodeRuntimeConfig } from "../interfaces.js";
 import type { OfficialProviderRuntimeCapability } from "./official-app-server-runtime.js";
@@ -8,7 +8,7 @@ type JsonRecord = Record<string, unknown>;
 
 interface ProviderRule {
   providerId?: string;
-  config?: { access?: { type?: string; mode?: string; accountType?: string } };
+  config?: { builtinModelIds?: unknown; access?: { type?: string; mode?: string; accountType?: string } };
 }
 
 type AccountPlanKind =
@@ -96,6 +96,115 @@ export function buildAccountProviderPayload(
     providers,
     states,
   };
+}
+
+/** Presence is a discovery hint only. Never read the Desktop secret store. */
+export function hasNativeAccountState(personal: string): boolean {
+  const dir = zcodeV2DataDir(personal);
+  if (!dir) return false;
+  try {
+    return ["credentials.json", "credential-source"].every(name => {
+      const stat = lstatSync(path.join(dir, name));
+      return stat.isFile() && stat.size > 0;
+    });
+  } catch { return false; }
+}
+
+/** Only the active Desktop family and its selected individual plan may be probed. */
+function nativeCodingPlan(config: ZCodeRuntimeConfig, homeDir: string, requested?: string) {
+  if (!hasNativeAccountState(config.providerPersonalConfigFile)) return null;
+  const settings = readJson(accountSettingFile(homeDir));
+  const family = settings?.providerFamilyDomain;
+  if (family !== "bigmodel" && family !== "zai") return null;
+  const selection = asRecord(asRecord(settings?.providerFamilyConnectionSelections)[family]);
+  if (selection.kind !== "individual-coding-plan") return null;
+  const providerId = "account:" + family + "-individual-coding-plan";
+  if (requested && requested !== providerId) return null;
+  const rule = readProviderRules(readJson(config.providerBuiltinConfigFile))
+    .find(item => isRecord(item) && item.providerId === providerId) as ProviderRule | undefined;
+  const access = rule?.config?.access;
+  const models = rule?.config?.builtinModelIds;
+  if (access?.type !== "zhipu-account" || access.accountType !== family
+    || access.mode !== selection.kind || !Array.isArray(models)) return null;
+  const modelId = models.find(isNonEmptyString);
+  return modelId ? { providerId, modelId, access, family } : null;
+}
+
+/** Probe through the shipped OAuth service. Only the verdict enters the overlay. */
+export async function buildLiveAccountProviderPayload(
+  config: ZCodeRuntimeConfig, homeDir: string, signal: AbortSignal,
+  options: {
+    taskProviderId?: string | undefined;
+    verifiedSelection?: VerifiedAccountProviderSelection | undefined;
+    workerModuleUrl?: string | URL | undefined;
+    factoryLoader: typeof import("../adapters/official-host-adapter.js").loadOfficialHostProviderRuntimeAuthFactory;
+  },
+): Promise<AccountProviderPayload | null> {
+  if (signal.aborted) throw new Error("Native account authorization cancelled.");
+  const payload = buildAccountProviderPayload(config, options.verifiedSelection, homeDir, options.taskProviderId);
+  if (!payload || options.verifiedSelection) return payload;
+  const plan = nativeCodingPlan(config, homeDir, options.taskProviderId);
+  if (!plan) return payload;
+  const { providerId, family, modelId, access } = plan;
+  const provider = payload.providers[providerId];
+  const state = payload.states[providerId];
+  const dataBaseDir = zcodeDataBaseDir(config.providerPersonalConfigFile);
+  if (!provider || !state || !dataBaseDir) return payload;
+  const entitled = await boundedAuthorization(signal, async (probe, expired) => {
+    const factory = await options.factoryLoader(options.workerModuleUrl);
+    if (expired()) return false;
+    const service = factory({
+      dataBaseDir,
+      resolveCurrentAccountAccess: async candidate =>
+        !expired() && candidate.type === access.type && candidate.accountType === family && candidate.mode === access.mode
+          && nativeCodingPlan(config, homeDir, providerId)?.modelId === modelId
+          ? { type: access.type, family, planKind: access.mode } : null,
+    });
+    if (expired()) return false;
+    const result = await service.resolveProviderRuntimeRequest({
+      providerId, accountAccess: access, modelSelection: { providerId, modelId }, reason: "usage",
+    }, { signal: probe });
+    return !expired() && result.headersApplied === true && isRecord(result.requestAuth)
+      && isNonEmptyString(result.requestAuth.apiKey)
+      && nativeCodingPlan(config, homeDir, providerId)?.modelId === modelId;
+  });
+  if (signal.aborted) throw new Error("Native account authorization cancelled.");
+  provider.access.entitled = entitled;
+  state.entitled = entitled;
+  state.availability = entitled ? "available" : "unavailable";
+  payload.revision = accountProviderRevision(payload.basedOnZCodeBuiltinRevision, payload.providers, payload.states);
+  return payload;
+}
+
+// Race even uncooperative loaders and services. Only the caller can update
+// the overlay. Promise.race also handles a late rejection after cancellation.
+async function boundedAuthorization(
+  caller: AbortSignal,
+  authorize: (signal: AbortSignal, expired: () => boolean) => Promise<boolean>,
+): Promise<boolean> {
+  const controller = new AbortController();
+  const timeoutMs = 15_000;
+  const deadline = performance.now() + timeoutMs;
+  const expired = () => controller.signal.aborted || performance.now() >= deadline;
+  let stop!: () => void;
+  const stopped = new Promise<false>(resolve => {
+    stop = () => { resolve(false); controller.abort(); };
+  });
+  caller.addEventListener("abort", stop, { once: true });
+  const timer = setTimeout(stop, timeoutMs);
+  let entitled: boolean;
+  try {
+    entitled = await Promise.race([authorize(controller.signal, expired), stopped]);
+  } catch {
+    // Do not propagate service errors or caller-supplied secrets.
+    throw new Error("Native account authorization failed.");
+  } finally {
+    clearTimeout(timer);
+    caller.removeEventListener("abort", stop);
+  }
+  if (caller.aborted) throw new Error("Native account authorization cancelled.");
+  if (expired()) throw new Error("Native account authorization timed out.");
+  return entitled;
 }
 
 /** Official account settings live under the user's original .zcode directory. */
@@ -281,6 +390,9 @@ function readAccountProviderSource(
     ? taskProviderId
     : null;
 
+  // Native individual plans start closed, including unselected families.
+  // Only the live verdict may elevate them. Legacy installs retain their cache.
+  const nativeAccount = hasNativeAccountState(config.providerPersonalConfigFile);
   const entries = providerRules.map((rule): AccountProviderSourceEntry => {
     const providerId = rule.providerId!;
     const legacyId = configProviderId(providerId, rule);
@@ -295,7 +407,8 @@ function readAccountProviderSource(
     // as entitled; only the exact verified selection can do so.
     const entitled = planKind === "start-plan"
       ? selectedEntitled
-      : cacheStatus === "available" || (legacyConfig.enabled === true && apiKey.length > 0);
+      : !(nativeAccount && planKind === "individual-coding-plan")
+        && (cacheStatus === "available" || (legacyConfig.enabled === true && apiKey.length > 0));
     const desktopCurrent = isCurrentProvider(
       rule,
       legacyId,
